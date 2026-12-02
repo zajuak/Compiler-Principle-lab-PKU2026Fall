@@ -21,8 +21,23 @@ void LoadValue(koopa_raw_value_t value, const std::string &reg, std::ostream &ou
 
         case KOOPA_RVT_BINARY:
         case KOOPA_RVT_LOAD:
+        case KOOPA_RVT_CALL:
             EmitStackLoad(reg, context.stack.GetOffset(value), out);
             break;
+        case KOOPA_RVT_FUNC_ARG_REF: {
+            // index 从 0 开始。
+            const auto index = value->kind.data.func_arg_ref.index;
+
+            if (index < 8) {
+                // 前八个参数由 a0～a7 传入。
+                out << "  mv " << reg << ", a" << index << '\n';
+            } else {
+                // 其余参数位于调用者的栈帧中。
+                const int offset = context.stack.GetSize() + (static_cast<int>(index) - 8) * 4;
+                EmitStackLoad(reg, offset, out);
+            }
+            break;
+        }
     }
 }
 
@@ -43,6 +58,7 @@ void Visit(const koopa_raw_load_t &load, std::ostream &out, RiscvContext &contex
 void Visit(const koopa_raw_store_t &store, std::ostream &out, RiscvContext &context);
 void Visit(const koopa_raw_branch_t &branch, std::ostream &out, RiscvContext &context);
 void Visit(const koopa_raw_jump_t &jump, std::ostream &out, RiscvContext &context);
+void Visit(const koopa_raw_call_t &call, std::ostream &out, RiscvContext &context);
 
 // 访问 raw program。
 void Visit(const koopa_raw_program_t &program, std::ostream &out, RiscvContext &context) {
@@ -87,6 +103,10 @@ void Visit(const koopa_raw_function_t &func, std::ostream &out, RiscvContext &co
     out << "  .globl " << name <<"\n";
     out << name << ":\n"; 
     EmitStackAdjust(-context.stack.GetSize(), out);
+    // 如果函数内部还会调用其他函数，保存进入时的返回地址。
+    if (context.stack.HasCall()) {
+        EmitStackStore("ra", context.stack.GetRaOffset(), out);
+    }
     Visit(func->bbs, out, context);
 }
 
@@ -103,6 +123,28 @@ void Visit(const koopa_raw_value_t &value, std::ostream &out, RiscvContext &cont
         case KOOPA_RVT_ALLOC:
             // Analyze 已经为对象安排了空间。
             break;
+        case KOOPA_RVT_GLOBAL_ALLOC: {
+            const char *name = value->name + 1;
+            const auto init = kind.data.global_alloc.init;
+
+            out << "  .data\n";
+            out << "  .globl " << name << '\n';
+            out << "  .align 2\n";
+            out << name << ":\n";
+
+            switch (init->kind.tag) {
+                case KOOPA_RVT_ZERO_INIT:
+                    out << "  .zero 4\n";
+                    break;
+
+                case KOOPA_RVT_INTEGER:
+                    out << "  .word " << init->kind.data.integer.value << '\n';
+                    break;
+            }
+
+            out << '\n';
+            break;
+        }
         case KOOPA_RVT_LOAD:
             Visit(kind.data.load, out, context);
             EmitStackStore("t0", context.stack.GetOffset(value), out);
@@ -123,6 +165,13 @@ void Visit(const koopa_raw_value_t &value, std::ostream &out, RiscvContext &cont
         case KOOPA_RVT_JUMP:
             Visit(kind.data.jump, out, context);
             break;
+        case KOOPA_RVT_CALL:
+            Visit(kind.data.call, out, context);
+            // 只有带返回值的调用才有结果栈槽。
+            if (value->ty->tag != KOOPA_RTT_UNIT) {
+                EmitStackStore("a0", context.stack.GetOffset(value), out);
+            }
+            break;
         default:
             break;
     }
@@ -132,6 +181,10 @@ void Visit(const koopa_raw_value_t &value, std::ostream &out, RiscvContext &cont
 void Visit(const koopa_raw_return_t &ret, std::ostream &out, RiscvContext &context) {
     if (ret.value != nullptr) {
         LoadValue(ret.value, "a0", out, context);
+    }
+    // 此时 sp 仍指向当前函数的栈帧。
+    if (context.stack.HasCall()) {
+        EmitStackLoad("ra", context.stack.GetRaOffset(), out);
     }
     EmitStackAdjust(context.stack.GetSize(), out);
     out << "  ret\n";
@@ -196,14 +249,27 @@ void Visit(const koopa_raw_binary_t &binary, std::ostream &out, RiscvContext &co
 
 void Visit(const koopa_raw_load_t &load, std::ostream &out, RiscvContext &context) {
     // 读取变量当前的值，暂存在 t0。
-    EmitStackLoad("t0", context.stack.GetOffset(load.src), out);
+    if (load.src->kind.tag == KOOPA_RVT_GLOBAL_ALLOC) {
+        // 取得全局变量的地址，再读取内容。
+        out << "  la t0, " << (load.src->name + 1) << '\n';
+        out << "  lw t0, 0(t0)\n";
+    } else {
+        //局部变量
+        EmitStackLoad("t0", context.stack.GetOffset(load.src), out);
+    }
 }
 
 void Visit(const koopa_raw_store_t &store, std::ostream &out, RiscvContext &context) {
     // 读取要写入的值。
     LoadValue(store.value, "t0", out, context);
     // 写入目标变量的位置。
-    EmitStackStore("t0", context.stack.GetOffset(store.dest), out);
+    if (store.dest->kind.tag == KOOPA_RVT_GLOBAL_ALLOC) {
+        // t1 保存全局变量的地址。
+        out << "  la t1, " << (store.dest->name + 1) << '\n';
+        out << "  sw t0, 0(t1)\n";
+    } else {
+        EmitStackStore("t0", context.stack.GetOffset(store.dest), out);
+    }
 }
 
 void Visit(const koopa_raw_branch_t &branch, std::ostream &out, RiscvContext &context) {
@@ -215,6 +281,29 @@ void Visit(const koopa_raw_branch_t &branch, std::ostream &out, RiscvContext &co
 void Visit(const koopa_raw_jump_t &jump, std::ostream &out, RiscvContext &context) {
     out << "  j "<< BlockLabel(jump.target, context) << '\n';
 }
+
+void Visit(const koopa_raw_call_t &call, std::ostream &out, RiscvContext &context) {
+    // 将实参放到调用约定指定的位置。
+    for (std::size_t i = 0; i < call.args.len; ++i) {
+        auto arg = reinterpret_cast<koopa_raw_value_t>(call.args.buffer[i]);
+
+        if (i < 8) {
+            // 前八个参数放入 a0～a7。
+            const auto reg = "a" + std::to_string(i);
+            LoadValue(arg, reg, out, context);
+        } else {
+            // 第九个及之后的参数放入当前栈帧的传出参数区。
+            LoadValue(arg, "t0", out, context);
+
+            const int offset = static_cast<int>(i - 8) * 4;
+            EmitStackStore("t0", offset, out);
+        }
+    }
+
+    // 去掉 Koopa 函数名开头的 @。
+    out << "  call " << (call.callee->name + 1) << '\n';
+}
+
 }  // namespace
 
 void GenerateRiscv(const koopa_raw_program_t &raw, std::ostream &out) {

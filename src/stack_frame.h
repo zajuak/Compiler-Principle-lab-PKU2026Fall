@@ -23,7 +23,14 @@ public:
     // 获取对齐后的栈帧大小。
     int GetSize() const;
 
+    // 当前函数是否包含函数调用。
+    bool HasCall() const;
+
+    // 保存 ra 的位置；仅在 HasCall() 为 true 时使用。
+    int GetRaOffset() const;
+
 private:
     std::unordered_map<koopa_raw_value_t, int> offsets;
     int stack_size = 0;
+    bool has_call = false;
 };

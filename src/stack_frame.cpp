@@ -1,6 +1,7 @@
 #include "stack_frame.h"
 
 #include <cstddef>
+#include <algorithm>
 
 namespace {
 
@@ -45,8 +46,28 @@ void EmitStackStore(const std::string &reg, int offset, std::ostream &out) {
 void StackFrame::Analyze(const koopa_raw_function_t &func) {
     offsets.clear();
     stack_size = 0;
-    int next_offset = 0;
+    has_call = false;
+    
+    int outgoing_size = 0;
+    // 第一遍：检查 call，确定传出参数区的最大大小。
+    for (std::size_t i = 0; i < func->bbs.len; ++i) {
+        auto bb = reinterpret_cast<koopa_raw_basic_block_t>(func->bbs.buffer[i]);
+        for (std::size_t j = 0; j < bb->insts.len; ++j) {
+            auto value = reinterpret_cast<koopa_raw_value_t>(bb->insts.buffer[j]);
+            if (value->kind.tag != KOOPA_RVT_CALL) {
+                continue;
+            }
+            has_call = true;
+            const auto &call = value->kind.data.call;
+            const int extra_count = std::max(static_cast<int>(call.args.len) - 8, 0);
+            outgoing_size = std::max(outgoing_size, extra_count * 4);
+        }
+    }
 
+    // 最低地址先留给传出参数。
+    int next_offset = outgoing_size;
+
+    // 第二遍：为局部变量和指令结果安排位置。
     for (std::size_t i = 0; i < func->bbs.len; ++i) {
         auto bb = reinterpret_cast<koopa_raw_basic_block_t>(func->bbs.buffer[i]);
         for (std::size_t j = 0; j < bb->insts.len; ++j) {
@@ -59,8 +80,11 @@ void StackFrame::Analyze(const koopa_raw_function_t &func) {
             next_offset += 4;
         }
     }
+    // 此时 next_offset 已经包含 A 和 S。
+    const int ra_size = has_call ? 4 : 0;
+    const int total_size = next_offset + ra_size;
     // 向上对齐到 16 字节。
-    stack_size = (next_offset + 15) / 16 * 16;
+    stack_size = (total_size + 15) / 16 * 16;
 }
 
 int StackFrame::GetOffset(koopa_raw_value_t value) const {
@@ -69,4 +93,12 @@ int StackFrame::GetOffset(koopa_raw_value_t value) const {
 
 int StackFrame::GetSize() const {
     return stack_size;
+}
+
+bool StackFrame::HasCall() const {
+    return has_call;
+}
+
+int StackFrame::GetRaOffset() const {
+    return stack_size - 4;
 }
