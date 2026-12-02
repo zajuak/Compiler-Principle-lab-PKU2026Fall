@@ -46,9 +46,10 @@ using namespace std;
 %token CONST
 %token IF ELSE
 %token WHILE CONTINUE BREAK
+%token VOID
 
 // 非终结符的类型定义
-%type <ast_val> FuncDef FuncType Block Stmt 
+%type <ast_val> FuncDef Block Stmt 
 %type <ast_val> Exp PrimaryExp Number UnaryExp MulExp AddExp LOrExp RelExp EqExp LAndExp
 %type <ast_val> Decl ConstDecl ConstDef ConstInitVal ConstExp
 %type <ast_val> BlockItem LVal
@@ -58,30 +59,101 @@ using namespace std;
 %type <ast_val> VarDecl VarDef InitVal
 %type <ast_list> VarDefList
 %type <ast_val> MatchedStmt OpenStmt SimpleStmt
+%type <ast_val> FuncFParam
+%type <ast_list> CompUnitItems
+%type <ast_list> OptFuncFParams FuncFParams
+%type <ast_list> OptFuncRParams FuncRParams
 
 %%
 
 CompUnit
+  : CompUnitItems {
+    auto items = unique_ptr<vector<unique_ptr<BaseAST>>>($1);
+    auto node = make_unique<CompUnitAST>();
+    node->items = std::move(*items);
+    ast = std::move(node);
+  }
+  ;
+
+CompUnitItems
   : FuncDef {
-    auto comp_unit = make_unique<CompUnitAST>();
-    comp_unit->func_def = unique_ptr<BaseAST>($1);
-    ast = std::move(comp_unit);
+    auto items = new vector<unique_ptr<BaseAST>>();
+    items->emplace_back($1);
+    $$ = items;
+  }
+  | Decl {
+    auto items = new vector<unique_ptr<BaseAST>>();
+    items->emplace_back($1);
+    $$ = items;
+  }  
+  | CompUnitItems FuncDef {
+    $1->emplace_back($2);
+    $$ = $1;
+  }
+  | CompUnitItems Decl {
+    $1->emplace_back($2);
+    $$ = $1;
   }
   ;
 
 FuncDef
-  : FuncType IDENT '(' ')' Block {
+  : BType IDENT '(' OptFuncFParams ')' Block {
     auto ast = new FuncDefAST();
-    ast->func_type = unique_ptr<BaseAST>($1);
+
+    // BType 表示 int，手动建立返回类型节点。
+    auto type = make_unique<FuncTypeAST>();
+    type->is_void = false;
+    ast->func_type = std::move(type);
+
     ast->ident = *unique_ptr<string>($2);
-    ast->block = unique_ptr<BaseAST>($5);
+    auto params = unique_ptr<vector<unique_ptr<BaseAST>>>($4);
+    ast->params = std::move(*params);
+    ast->block = unique_ptr<BaseAST>($6);
+    $$ = ast;
+  }
+  | VOID IDENT '(' OptFuncFParams ')' Block {
+    auto ast = new FuncDefAST();
+
+    // void 返回类型。
+    auto type = make_unique<FuncTypeAST>();
+    type->is_void = true;
+    ast->func_type = std::move(type);
+
+    ast->ident = *unique_ptr<string>($2);
+    auto params = unique_ptr<vector<unique_ptr<BaseAST>>>($4);
+    ast->params = std::move(*params);
+    ast->block = unique_ptr<BaseAST>($6);
     $$ = ast;
   }
   ;
+  ;
+OptFuncFParams
+  : %empty {
+    $$ = new vector<unique_ptr<BaseAST>>();
+  }
+  | FuncFParams {
+    $$ = $1;
+  }
+  ;
 
-FuncType
-  : INT {
-    $$ = new FuncTypeAST();
+FuncFParams
+  : FuncFParam {
+    auto params = new vector<unique_ptr<BaseAST>>();
+    params->emplace_back($1);
+    $$ = params;
+  }
+  | FuncFParams ',' FuncFParam {
+    $1->emplace_back($3);
+    $$ = $1;
+  }
+  ;
+
+FuncFParam
+  : BType IDENT {
+    auto ident = unique_ptr<string>($2);
+    auto node = new FuncFParamAST();
+    node->ident = *ident;
+    $$ = node;
   }
   ;
 
@@ -196,6 +268,11 @@ SimpleStmt
   | CONTINUE ';' {
       $$ = new ContinueStmtAST();
   }
+  | RETURN ';' {
+    auto node = new StmtAST();
+    node->exp = nullptr;
+    $$ = node;
+}
   ;
 
 //常量和变量
@@ -356,6 +433,35 @@ UnaryExp
     ast -> op = static_cast<char>($1);
     ast -> operand = unique_ptr <BaseAST>($2);
     $$ = ast;
+  }
+  | IDENT '(' OptFuncRParams ')' {
+    auto ident = unique_ptr<string>($1);
+    auto args = unique_ptr<vector<unique_ptr<BaseAST>>>($3);
+    auto node = new CallExprAST();
+    node->ident = *ident;
+    node->args = std::move(*args);
+    $$ = node;
+  }
+  ;
+
+OptFuncRParams
+  : %empty {
+    $$ = new vector<unique_ptr<BaseAST>>();
+  }
+  | FuncRParams {
+    $$ = $1;
+  }
+  ;
+
+FuncRParams
+  : Exp {
+    auto args = new vector<unique_ptr<BaseAST>>();
+    args->emplace_back($1);
+    $$ = args;
+  }
+  | FuncRParams ',' Exp {
+    $1->emplace_back($3);
+    $$ = $1;
   }
   ;
 

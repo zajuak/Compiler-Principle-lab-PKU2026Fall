@@ -7,15 +7,23 @@
 #include <vector>
 #include <unordered_map>
 
+struct FunctionInfo {
+    bool is_void = false;
+    std::size_t param_count = 0;
+};
+
 struct Symbol {
     enum class Kind {
         Constant,
-        Variable
+        Variable,
+        Function
     };
 
     Kind kind;
     int value = 0;          // 常量使用
     std::string address;    // 变量使用
+
+    FunctionInfo function{};
 };
 
 struct LoopTargets {
@@ -30,6 +38,7 @@ struct IRContext {
     std::vector<std::unordered_map<std::string, Symbol>> scopes;
     std::size_t next_label = 0;
     std::vector<LoopTargets> loops;
+    bool current_function_is_void = false;
     
     std::string NewTemp();
     void EnterScope();
@@ -37,6 +46,7 @@ struct IRContext {
     void Declare(const std::string &name, const Symbol &symbol);
     const Symbol &Lookup(const std::string &name) const;
     std::string NewLabel(const std::string &prefix);
+    void ResetFunctionState(bool is_void);
 };
 
 // 所有 AST 的基类
@@ -53,7 +63,7 @@ class CompUnitAST : public BaseAST {
     public:
     using BaseAST::GenerateIR;
     // 用智能指针管理对象
-    std::unique_ptr<BaseAST> func_def;
+    std::vector<std::unique_ptr<BaseAST>> items;
 
     std::string GenerateIR(std::ostream &out, IRContext &context) const override;
 
@@ -66,6 +76,8 @@ class FuncDefAST : public BaseAST {
     std::unique_ptr<BaseAST> func_type;
     std::string ident;
     std::unique_ptr<BaseAST> block;
+    std::vector<std::unique_ptr<BaseAST>> params;
+
     std::string GenerateIR(std::ostream &out, IRContext &context) const override;
 
 };
@@ -74,9 +86,29 @@ class FuncDefAST : public BaseAST {
 class FuncTypeAST : public BaseAST {
     public:
     using BaseAST::GenerateIR;
+    bool is_void = false;
 
     std::string GenerateIR(std::ostream &, IRContext &) const override;
 
+};
+
+class FuncFParamAST : public BaseAST {
+public:
+    using BaseAST::GenerateIR;
+    std::string ident;
+
+    std::string GenerateIR(std::ostream &out, IRContext &context) const override;
+};
+
+class CallExprAST : public BaseAST {
+public:
+    using BaseAST::GenerateIR;
+
+    std::string ident;
+    std::vector<std::unique_ptr<BaseAST>> args;
+
+    std::string GenerateIR(std::ostream &out, IRContext &context) const override;
+    int Calculate(const IRContext &context) const override;
 };
 
 // Block
@@ -217,3 +249,4 @@ public:
 
     std::string GenerateIR(std::ostream &out, IRContext &context) const override;
 };
+

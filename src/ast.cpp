@@ -1,4 +1,5 @@
 #include "ast.h"
+#include "sysy_library.h"
 
 #include <cstdint>
 #include <stdexcept>
@@ -31,6 +32,14 @@ std::string IRContext::NewLabel(const std::string &prefix) {
     return "%" + prefix + "_" + std::to_string(next_label++);
 }
 
+void IRContext::ResetFunctionState(bool is_void) {
+    next_temp = 0;
+    next_label = 0;
+    terminated = false;
+    loops.clear();
+    current_function_is_void = is_void;
+}
+
 void BaseAST::GenerateIR(std::ostream &out) const {
     IRContext context;
     GenerateIR(out, context);
@@ -40,25 +49,127 @@ int BaseAST::Calculate(const IRContext &) const {
 }
 
 std::string CompUnitAST::GenerateIR(std::ostream &out, IRContext &context) const {
-    return func_def->GenerateIR(out, context);
+    context = IRContext{};
+
+    // 整个编译单元共享一个全局作用域。
+    context.EnterScope();
+    // 声明库函数
+    InitSysYLibrary(out, context);
+    for (const auto &item : items) {
+        item->GenerateIR(out, context);
+    }
+
+    context.ExitScope();
+    return "";
 }
 
 std::string FuncDefAST::GenerateIR(std::ostream &out, IRContext &context) const {
-    context = IRContext{};
+    const auto *type_node = static_cast<const FuncTypeAST*>(func_type.get());
+    context.ResetFunctionState(type_node->is_void);
+
+    // 先登记函数，让函数体能够递归调用自己。
+    Symbol symbol{};
+    symbol.kind = Symbol::Kind::Function;
+    symbol.function = FunctionInfo{type_node->is_void, params.size()};
+    context.Declare(ident, symbol);
+
+    // 为传入的形参值生成 IR 名称。
+    std::vector<std::string> param_values;
+    for (std::size_t i = 0; i < params.size(); ++i) {
+        param_values.push_back(context.NewTemp());
+    }
+
+    out << "fun @" << ident << "(";
+    for (std::size_t i = 0; i < params.size(); ++i) {
+        if (i != 0) {
+            out << ", ";
+        }
+        out << param_values[i] << ": i32";
+    }
+    out<< ")";
+
     const auto type = func_type->GenerateIR(out, context);
-    out << "fun @" << ident << "(): " << type << " {\n";
-    out << "%entry:\n";    
+    if (!type.empty()) {
+        out << ": " << type;
+    }
+    out << " {\n%entry:\n";
+
+    // 为形参建立作用域。
+    context.EnterScope();
+ 
+    for (std::size_t i = 0; i < params.size(); ++i) {
+        const auto name = params[i]->GenerateIR(out, context);
+        const auto address = context.NewTemp();
+
+        out << "  " << address << " = alloc i32\n";
+        out << "  store " << param_values[i] << ", " << address << '\n';
+
+        context.Declare(name, Symbol{Symbol::Kind::Variable, 0, address});
+    }
+ 
     block->GenerateIR(out, context);
+
+    // 为没有显式返回的路径补终结指令。
     if (!context.terminated) {
-        out << "  ret 0\n";
+        out << (type_node->is_void ? "  ret\n" : "  ret 0\n");
         context.terminated = true;
     }
+
+    context.ExitScope();
     out << "}\n";
     return "";
 }
 
 std::string FuncTypeAST::GenerateIR(std::ostream &, IRContext &) const {
-    return "i32";
+    return is_void ? "" : "i32";
+}
+
+std::string FuncFParamAST::GenerateIR(std::ostream &, IRContext &) const {
+
+    return ident;
+}
+
+std::string CallExprAST::GenerateIR(std::ostream &out, IRContext &context) const {
+    const auto &symbol = context.Lookup(ident);
+    const auto function = symbol.function;
+
+    // 先生成所有实参，收集各自的结果操作数。
+    std::vector<std::string> arg_values;
+    arg_values.reserve(args.size());
+
+    for (const auto &arg : args) {
+        const auto value = arg->GenerateIR(out, context);
+        arg_values.push_back(value);
+    }
+
+    // int 调用产生结果，void 调用不产生结果。
+    std::string result;
+    if (!function.is_void) {
+        result = context.NewTemp();
+    }
+
+    out << "  ";
+
+    if (!result.empty()) {
+        out << result << " = ";
+    }
+
+    out << "call @" << ident << "(";
+
+    for (std::size_t i = 0; i < arg_values.size(); ++i) {
+        if (i != 0) {
+            out << ", ";
+        }
+        out << arg_values[i];
+    }
+
+    out << ")\n";
+
+    return result;
+}
+
+int CallExprAST::Calculate(const IRContext &) const {
+    throw std::logic_error("Function call is not a constant expression");
 }
 
 std::string BlockAST::GenerateIR(std::ostream &out, IRContext &context) const {
@@ -72,8 +183,12 @@ std::string BlockAST::GenerateIR(std::ostream &out, IRContext &context) const {
 }
 
 std::string StmtAST::GenerateIR(std::ostream &out, IRContext &context) const {
-    const auto value = exp->GenerateIR(out, context);
-    out << "  ret " << value << "\n";
+    if (context.current_function_is_void) {
+        out << "  ret\n";
+    } else {
+        const auto value = exp->GenerateIR(out, context);
+        out << "  ret " << value << "\n";
+    }
     context.terminated = true;
     return "";
 }
@@ -93,6 +208,33 @@ std::string VarDeclAST::GenerateIR(std::ostream &out, IRContext &context) const 
 }
 
 std::string VarDefAST::GenerateIR(std::ostream &out, IRContext &context) const {
+    //全局变量
+    if (context.scopes.size() == 1) {
+        // 全局变量使用全局名称。
+        const auto address = "@" + ident;
+
+        // 全局初始化表达式必须在编译期计算。
+        int value;
+        if (init_val != nullptr) {
+            value = init_val->Calculate(context);
+        } else {
+            value = 0;
+        }
+
+        context.Declare(ident, Symbol{Symbol::Kind::Variable, 0, address});
+
+        out << "global " << address << " = alloc i32, ";
+
+        if (init_val != nullptr) {
+            out << value;
+        } else {
+            out << "zeroinit";
+        }
+        out << '\n';
+        return "";
+    }
+
+    // 局部变量
     // 为变量的存储位置生成唯一的 IR 名称。
     const auto address = context.NewTemp();
     out << "  " << address << " = alloc i32\n";
