@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <algorithm>
+#include <stdexcept>
 
 namespace {
 
@@ -43,6 +44,34 @@ void EmitStackStore(const std::string &reg, int offset, std::ostream &out) {
     }
 }
 
+int GetTypeSize(koopa_raw_type_t type) {
+    switch (type->tag) {
+        case KOOPA_RTT_INT32:
+            return 4;
+
+        case KOOPA_RTT_POINTER:
+            return 4;
+
+        case KOOPA_RTT_ARRAY:
+            return static_cast<int>(type->data.array.len) * GetTypeSize(type->data.array.base);
+
+        case KOOPA_RTT_UNIT:
+            return 0;
+
+        default:
+            throw std::logic_error("Unsupported Koopa type");
+    }
+}
+
+void EmitStackAddress(const std::string &reg, int offset, std::ostream &out) {
+    if (FitsImm12(offset)) {
+        out << "  addi " << reg << ", sp, " << offset << '\n';
+    } else {
+        out << "  li " << reg << ", " << offset << '\n';
+        out << "  add " << reg << ", sp, " << reg << '\n';
+    }
+}
+
 void StackFrame::Analyze(const koopa_raw_function_t &func) {
     offsets.clear();
     stack_size = 0;
@@ -77,7 +106,13 @@ void StackFrame::Analyze(const koopa_raw_function_t &func) {
                 continue;
             }
             offsets.emplace(value, next_offset);
-            next_offset += 4;
+            if (value->kind.tag == KOOPA_RVT_ALLOC) {
+                // alloc 分配实际对象所需的空间
+                next_offset += GetTypeSize(value->ty->data.pointer.base);
+            } else {
+                // 其他指令保存计算结果
+                next_offset += GetTypeSize(value->ty);
+            }
         }
     }
     // 此时 next_offset 已经包含 A 和 S。

@@ -11,6 +11,10 @@ void EmitStackAdjust(int delta, std::ostream &out);
 void EmitStackLoad(const std::string &reg, int offset, std::ostream &out);
 //store
 void EmitStackStore(const std::string &reg, int offset, std::ostream &out);
+// 计算 Koopa 类型占用的字节数
+int GetTypeSize(koopa_raw_type_t type);
+// 获取栈上对象的地址
+void EmitStackAddress(const std::string &reg, int offset, std::ostream &out);
 
 class StackFrame {
 public:

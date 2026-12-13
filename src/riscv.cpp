@@ -18,10 +18,19 @@ void LoadValue(koopa_raw_value_t value, const std::string &reg, std::ostream &ou
         case KOOPA_RVT_INTEGER:
             out << "  li " << reg << ", " << value->kind.data.integer.value << '\n';
             break;
-
+        // 局部对象的地址
+        case KOOPA_RVT_ALLOC:
+            EmitStackAddress(reg, context.stack.GetOffset(value), out);
+            break;
+        // 全局对象的地址
+        case KOOPA_RVT_GLOBAL_ALLOC:
+            out << "  la " << reg << ", " << (value->name + 1) << '\n';
+            break;
         case KOOPA_RVT_BINARY:
         case KOOPA_RVT_LOAD:
         case KOOPA_RVT_CALL:
+        case KOOPA_RVT_GET_PTR:
+        case KOOPA_RVT_GET_ELEM_PTR:
             EmitStackLoad(reg, context.stack.GetOffset(value), out);
             break;
         case KOOPA_RVT_FUNC_ARG_REF: {
@@ -38,6 +47,48 @@ void LoadValue(koopa_raw_value_t value, const std::string &reg, std::ostream &ou
             }
             break;
         }
+    }
+}
+
+// 计算指针偏移
+void EmitPointerOffset(koopa_raw_value_t src, koopa_raw_value_t index, int stride, std::ostream &out, RiscvContext &context) {
+    // t0 保存基地址
+    LoadValue(src, "t0", out, context);
+    // t1 保存下标
+    LoadValue(index, "t1", out, context);
+    // t2 保存步长
+    out << "  li t2, " << stride << '\n';
+    // 计算字节偏移量
+    out << "  mul t1, t1, t2\n";
+    // 计算最终地址
+    out << "  add t0, t0, t1\n";
+}
+
+// 生成全局对象的初始化数据
+void EmitGlobalInitializer(koopa_raw_value_t init, std::ostream &out) {
+    switch (init->kind.tag) {
+        // 零初始化
+        case KOOPA_RVT_ZERO_INIT:
+            out << "  .zero " << GetTypeSize(init->ty) << '\n';
+            break;
+
+        // 整数初始化
+        case KOOPA_RVT_INTEGER:
+            out << "  .word " << init->kind.data.integer.value << '\n';
+            break;
+
+        // 数组初始化
+        case KOOPA_RVT_AGGREGATE: {
+            const auto &elements = init->kind.data.aggregate.elems;
+            for (std::size_t i = 0; i < elements.len; ++i) {
+                auto element = reinterpret_cast<koopa_raw_value_t>(elements.buffer[i]);
+                EmitGlobalInitializer(element, out);
+            }
+            break;
+        }
+
+        default:
+            throw std::logic_error("Unsupported global initializer");
     }
 }
 
@@ -126,22 +177,11 @@ void Visit(const koopa_raw_value_t &value, std::ostream &out, RiscvContext &cont
         case KOOPA_RVT_GLOBAL_ALLOC: {
             const char *name = value->name + 1;
             const auto init = kind.data.global_alloc.init;
-
             out << "  .data\n";
             out << "  .globl " << name << '\n';
             out << "  .align 2\n";
             out << name << ":\n";
-
-            switch (init->kind.tag) {
-                case KOOPA_RVT_ZERO_INIT:
-                    out << "  .zero 4\n";
-                    break;
-
-                case KOOPA_RVT_INTEGER:
-                    out << "  .word " << init->kind.data.integer.value << '\n';
-                    break;
-            }
-
+            EmitGlobalInitializer(init, out);
             out << '\n';
             break;
         }
@@ -172,6 +212,26 @@ void Visit(const koopa_raw_value_t &value, std::ostream &out, RiscvContext &cont
                 EmitStackStore("a0", context.stack.GetOffset(value), out);
             }
             break;
+
+        case KOOPA_RVT_GET_ELEM_PTR:{ 
+            const auto &gep = kind.data.get_elem_ptr;
+            // 计算每个元素占用的字节数
+            const int stride = GetTypeSize(value->ty->data.pointer.base);
+            EmitPointerOffset(gep.src, gep.index, stride, out, context);
+            // 保存计算得到的指针
+            EmitStackStore("t0", context.stack.GetOffset(value), out);
+            break;
+        }
+
+        case KOOPA_RVT_GET_PTR: {
+            const auto &gp = kind.data.get_ptr;
+            const int stride = GetTypeSize(value->ty->data.pointer.base);
+            EmitPointerOffset(gp.src, gp.index, stride, out, context);
+            // 保存计算得到的指针
+            EmitStackStore("t0", context.stack.GetOffset(value), out);
+            break;
+        }
+           
         default:
             break;
     }
@@ -248,28 +308,20 @@ void Visit(const koopa_raw_binary_t &binary, std::ostream &out, RiscvContext &co
 }
 
 void Visit(const koopa_raw_load_t &load, std::ostream &out, RiscvContext &context) {
-    // 读取变量当前的值，暂存在 t0。
-    if (load.src->kind.tag == KOOPA_RVT_GLOBAL_ALLOC) {
-        // 取得全局变量的地址，再读取内容。
-        out << "  la t0, " << (load.src->name + 1) << '\n';
-        out << "  lw t0, 0(t0)\n";
-    } else {
-        //局部变量
-        EmitStackLoad("t0", context.stack.GetOffset(load.src), out);
-    }
+    // 获取源地址
+    LoadValue(load.src, "t0", out, context);
+    // 读取地址中的内容
+    out << "  lw t0, 0(t0)\n";
 }
 
 void Visit(const koopa_raw_store_t &store, std::ostream &out, RiscvContext &context) {
     // 读取要写入的值。
     LoadValue(store.value, "t0", out, context);
-    // 写入目标变量的位置。
-    if (store.dest->kind.tag == KOOPA_RVT_GLOBAL_ALLOC) {
-        // t1 保存全局变量的地址。
-        out << "  la t1, " << (store.dest->name + 1) << '\n';
-        out << "  sw t0, 0(t1)\n";
-    } else {
-        EmitStackStore("t0", context.stack.GetOffset(store.dest), out);
-    }
+    // 获取目标地址
+    LoadValue(store.dest, "t1", out, context);
+
+    // 将值写入目标地址
+    out << "  sw t0, 0(t1)\n";
 }
 
 void Visit(const koopa_raw_branch_t &branch, std::ostream &out, RiscvContext &context) {
