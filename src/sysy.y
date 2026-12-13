@@ -63,6 +63,9 @@ using namespace std;
 %type <ast_list> CompUnitItems
 %type <ast_list> OptFuncFParams FuncFParams
 %type <ast_list> OptFuncRParams FuncRParams
+%type <ast_list> ArrayDims
+%type <ast_list> ArrayIndices
+%type <ast_list> InitValList ConstInitValList
 
 %%
 
@@ -153,6 +156,16 @@ FuncFParam
     auto ident = unique_ptr<string>($2);
     auto node = new FuncFParamAST();
     node->ident = *ident;
+    $$ = node;
+  }
+  | BType IDENT '[' ']' ArrayDims {
+    auto ident = unique_ptr<string>($2);
+    auto dims = unique_ptr<vector<unique_ptr<BaseAST>>>($5);
+
+    auto node = new FuncFParamAST();
+    node->ident = *ident;
+    node->is_array = true;
+    node->dims = std::move(*dims);
     $$ = node;
   }
   ;
@@ -285,7 +298,17 @@ Decl
   }
   ;
 
-  VarDecl
+ArrayDims
+  : %empty {
+    $$ = new vector<unique_ptr<BaseAST>>();
+  }
+  | ArrayDims '[' ConstExp ']' {
+    $1->emplace_back($3);
+    $$ = $1;
+  }
+  ;
+
+VarDecl
   : BType VarDefList ';' {
     auto defs = unique_ptr<vector<unique_ptr<BaseAST>>>($2);
     auto node = new VarDeclAST();
@@ -307,24 +330,50 @@ VarDefList
   ;
   
 VarDef
-  : IDENT {
+  : IDENT ArrayDims {
     auto ident = unique_ptr<string>($1);
+    auto dims = unique_ptr<vector<unique_ptr<BaseAST>>>($2);
     auto node = new VarDefAST();
     node->ident = *ident;
+    node->dims = std::move(*dims);
     node->init_val = nullptr;
     $$ = node;
   }
-  | IDENT '=' InitVal {
+  | IDENT ArrayDims '=' InitVal {
     auto ident = unique_ptr<string>($1);
+    auto dims = unique_ptr<vector<unique_ptr<BaseAST>>>($2);
     auto node = new VarDefAST();
     node->ident = *ident;
-    node->init_val = unique_ptr<BaseAST>($3);
+    node->dims = std::move(*dims);
+    node->init_val = unique_ptr<BaseAST>($4);
     $$ = node;
   }
   ;
 
 InitVal
   : Exp {
+    $$ = $1;
+  }
+  | '{' '}' {
+    $$ = new InitListAST();
+  }
+  | '{' InitValList '}' {
+    auto elements = unique_ptr<vector<unique_ptr<BaseAST>>>($2);
+
+    auto node = new InitListAST();
+    node->elements = std::move(*elements);
+    $$ = node;
+  }
+  ;
+
+InitValList
+  : InitVal {
+    auto elements = new vector<unique_ptr<BaseAST>>();
+    elements->emplace_back($1);
+    $$ = elements;
+  }
+  | InitValList ',' InitVal {
+    $1->emplace_back($3);
     $$ = $1;
   }
   ;
@@ -355,12 +404,13 @@ ConstDefList
   ;
 
 ConstDef
-  : IDENT '=' ConstInitVal {
+  : IDENT ArrayDims '=' ConstInitVal {
     auto ident = unique_ptr<string>($1);
-
+    auto dims = unique_ptr<vector<unique_ptr<BaseAST>>>($2);
     auto node = new ConstDefAST();
     node->ident = *ident;
-    node->init_val = unique_ptr<BaseAST>($3);
+    node->dims = std::move(*dims);
+    node->init_val = unique_ptr<BaseAST>($4);
     $$ = node;
   }
   ;
@@ -369,8 +419,30 @@ ConstInitVal
   : ConstExp {
     $$ = $1;
   }
+  | '{' '}' {
+    $$ = new InitListAST();
+  }
+  | '{' ConstInitValList '}' {
+    auto elements = unique_ptr<vector<unique_ptr<BaseAST>>>($2);
+
+    auto node = new InitListAST();
+    node->elements = std::move(*elements);
+    $$ = node;
+  }
   ;
 
+ConstInitValList
+  : ConstInitVal {
+    auto elements = new vector<unique_ptr<BaseAST>>();
+    elements->emplace_back($1);
+    $$ = elements;
+  }
+  | ConstInitValList ',' ConstInitVal {
+    $1->emplace_back($3);
+    $$ = $1;
+  }
+  ;
+  
 ConstExp
   : Exp {
     $$ = $1;
@@ -395,11 +467,24 @@ PrimaryExp
   }
   ;
 
+ArrayIndices
+  : %empty {
+    $$ = new vector<unique_ptr<BaseAST>>();
+  }
+  | ArrayIndices '[' Exp ']' {
+    $1->emplace_back($3);
+    $$ = $1;
+  }
+  ;
+
 LVal
-  : IDENT {
+  : IDENT ArrayIndices {
     auto ident = unique_ptr<string>($1);
+    auto indices = unique_ptr<vector<unique_ptr<BaseAST>>>($2);
+
     auto node = new LValAST();
     node->ident = *ident;
+    node->indices = std::move(*indices);
     $$ = node;
   }
   ;

@@ -16,7 +16,9 @@ struct Symbol {
     enum class Kind {
         Constant,
         Variable,
-        Function
+        Function,
+        Array,          // 普通数组和常量数组
+        ArrayParam      // 数组形参
     };
 
     Kind kind;
@@ -24,6 +26,10 @@ struct Symbol {
     std::string address;    // 变量使用
 
     FunctionInfo function{};
+    // 数组各维长度
+    std::vector<int> dims{};
+    // 是否为常量数组
+    bool is_const_array = false;
 };
 
 struct LoopTargets {
@@ -96,6 +102,10 @@ class FuncFParamAST : public BaseAST {
 public:
     using BaseAST::GenerateIR;
     std::string ident;
+    // 是否为数组形参
+    bool is_array = false;
+    // 第一维之后的各维长度表达式
+    std::vector<std::unique_ptr<BaseAST>> dims;
 
     std::string GenerateIR(std::ostream &out, IRContext &context) const override;
 };
@@ -148,7 +158,16 @@ class VarDefAST : public BaseAST {
 public:
     using BaseAST::GenerateIR;
     std::string ident;
+    std::vector<std::unique_ptr<BaseAST>> dims;
     std::unique_ptr<BaseAST> init_val;
+    std::string GenerateIR(std::ostream &out, IRContext &context) const override;
+};
+
+class InitListAST : public BaseAST {
+public:
+    using BaseAST::GenerateIR;
+    std::vector<std::unique_ptr<BaseAST>> elements;
+
     std::string GenerateIR(std::ostream &out, IRContext &context) const override;
 };
 
@@ -164,6 +183,7 @@ class ConstDefAST : public BaseAST {
 public:
     using BaseAST::GenerateIR;
     std::string ident;
+    std::vector<std::unique_ptr<BaseAST>> dims;
     std::unique_ptr<BaseAST> init_val;
 
     std::string GenerateIR(std::ostream &out, IRContext &context) const override;
@@ -173,7 +193,8 @@ class LValAST : public BaseAST {
 public:
     using BaseAST::GenerateIR;
     std::string ident;
-    std::string GetAddress(const IRContext &context) const;
+    std::vector<std::unique_ptr<BaseAST>> indices;
+    std::string GetAddress(std::ostream &out, IRContext &context) const;
     std::string GenerateIR(std::ostream &out, IRContext &context) const override;
     int Calculate(const IRContext &context) const override;
 };

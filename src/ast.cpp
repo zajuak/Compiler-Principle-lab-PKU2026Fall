@@ -1,5 +1,6 @@
 #include "ast.h"
 #include "sysy_library.h"
+#include "array.h"
 
 #include <cstdint>
 #include <stdexcept>
@@ -74,9 +75,24 @@ std::string FuncDefAST::GenerateIR(std::ostream &out, IRContext &context) const 
     context.Declare(ident, symbol);
 
     // 为传入的形参值生成 IR 名称。
+    // 保存形参的 IR 名称、类型和维度
     std::vector<std::string> param_values;
-    for (std::size_t i = 0; i < params.size(); ++i) {
+    std::vector<std::string> param_types;
+    std::vector<std::vector<int>> param_dims;
+
+    for (const auto &param : params) {
+        const auto *node = static_cast<const FuncFParamAST *>(param.get());
+        // 生成形参的 IR 名称
         param_values.push_back(context.NewTemp());
+        // 计算形参维度
+        const auto dimensions = CalculateDims(node->dims, context);
+        param_dims.push_back(dimensions);
+        // 构造形参类型
+        if (node->is_array) {
+            param_types.push_back("*" + GetArrayType(dimensions));
+        } else {
+            param_types.push_back("i32");
+        }
     }
 
     out << "fun @" << ident << "(";
@@ -84,7 +100,7 @@ std::string FuncDefAST::GenerateIR(std::ostream &out, IRContext &context) const 
         if (i != 0) {
             out << ", ";
         }
-        out << param_values[i] << ": i32";
+        out << param_values[i] << ": " << param_types[i];
     }
     out<< ")";
 
@@ -98,13 +114,25 @@ std::string FuncDefAST::GenerateIR(std::ostream &out, IRContext &context) const 
     context.EnterScope();
  
     for (std::size_t i = 0; i < params.size(); ++i) {
-        const auto name = params[i]->GenerateIR(out, context);
+        const auto *node = static_cast<const FuncFParamAST *>(params[i].get());
         const auto address = context.NewTemp();
 
-        out << "  " << address << " = alloc i32\n";
-        out << "  store " << param_values[i] << ", " << address << '\n';
+        // 根据参数类型分配空间
+            out << "  " << address << " = alloc " << param_types[i] << '\n';
+            // 保存传入的参数值
+            out << "  store " << param_values[i] << ", " << address << '\n';
 
-        context.Declare(name, Symbol{Symbol::Kind::Variable, 0, address});
+            // 登记形参
+            Symbol param_symbol{};
+            param_symbol.address = address;
+
+            if (node->is_array) {
+                param_symbol.kind = Symbol::Kind::ArrayParam;
+                param_symbol.dims = param_dims[i];
+            } else {
+                param_symbol.kind = Symbol::Kind::Variable;
+            }
+            context.Declare(node->ident, param_symbol);
     }
  
     block->GenerateIR(out, context);
@@ -208,6 +236,12 @@ std::string VarDeclAST::GenerateIR(std::ostream &out, IRContext &context) const 
 }
 
 std::string VarDefAST::GenerateIR(std::ostream &out, IRContext &context) const {
+    // 数组变量
+    if (!dims.empty()) {
+        const auto dimensions = CalculateDims(dims, context);
+        GenerateArrayIR(out, context, ident, dimensions, init_val.get(), false);
+        return "";
+    }
     //全局变量
     if (context.scopes.size() == 1) {
         // 全局变量使用全局名称。
@@ -251,6 +285,10 @@ std::string VarDefAST::GenerateIR(std::ostream &out, IRContext &context) const {
     return "";
 }
 
+std::string InitListAST::GenerateIR(std::ostream &, IRContext &) const {
+    throw std::logic_error("Initializer list cannot generate IR independently");
+}
+
 std::string ConstDeclAST::GenerateIR(std::ostream &out, IRContext &context) const {
     for (const auto &def : defs) {
         def->GenerateIR(out, context);
@@ -258,7 +296,14 @@ std::string ConstDeclAST::GenerateIR(std::ostream &out, IRContext &context) cons
     return "";
 }
 
-std::string ConstDefAST::GenerateIR(std::ostream &, IRContext &context) const {
+std::string ConstDefAST::GenerateIR(std::ostream &out, IRContext &context) const {
+    // 常量数组
+    if (!dims.empty()) {
+        const auto dimensions = CalculateDims(dims, context);
+        GenerateArrayIR(out, context, ident, dimensions, init_val.get(), true);
+        return "";
+    }
+    // 普通常量整数
     const auto value = init_val->Calculate(context);
     context.Declare(ident, Symbol{Symbol::Kind::Constant, value, ""});
     return "";
@@ -269,21 +314,69 @@ std::string LValAST::GenerateIR(std::ostream &out, IRContext &context) const {
     if (symbol.kind == Symbol::Kind::Constant) {
         return std::to_string(symbol.value);
     }
+    // 计算地址
+    const auto address = GetAddress(out, context);
+
+    // 处理数组
+    if (symbol.kind == Symbol::Kind::Array || symbol.kind == Symbol::Kind::ArrayParam) {
+        // 数组形参省略了第一维
+        const std::size_t dimension = symbol.dims.size() + (symbol.kind == Symbol::Kind::ArrayParam ? 1 : 0);
+        // 下标不足，仍然是数组
+        if (indices.size() < dimension) {
+            // 数组形参本身已经是指针
+            if (symbol.kind == Symbol::Kind::ArrayParam && indices.empty()) {
+                return address;
+            }
+            // 数组退化为指向首元素的指针
+            const auto ptr = context.NewTemp();
+
+            out << "  " << ptr << " = getelemptr " << address << ", 0\n";
+            return ptr;
+        }
+    }
+
+    // 普通变量或者完整寻址的数组元素
     const auto result = context.NewTemp();
-    out << "  " << result << " = load " << symbol.address << '\n';
+    out << "  " << result << " = load " << address << '\n';
     return result;
 }
 int LValAST::Calculate(const IRContext &context) const {
     const auto &it = context.Lookup(ident);
     return it.value;
 }
-std::string LValAST::GetAddress(const IRContext &context) const {
+std::string LValAST::GetAddress(std::ostream &out, IRContext &context) const {
     const auto &symbol = context.Lookup(ident);
-    return symbol.address;
+    // 普通整数变量
+    if (symbol.kind == Symbol::Kind::Variable) {
+        return symbol.address;
+    }
+    std::string address = symbol.address;
+    // 数组形参需要先取出保存的指针
+    if (symbol.kind == Symbol::Kind::ArrayParam) {
+        const auto ptr = context.NewTemp();
+        out << "  " << ptr << " = load " << address << '\n';
+        address = ptr;
+    }
+
+    // 逐维计算地址
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        const auto index = indices[i]->GenerateIR(out, context);
+        const auto ptr = context.NewTemp();
+
+        if (symbol.kind == Symbol::Kind::ArrayParam && i == 0) {
+            out << "  " << ptr << " = getptr " << address << ", " << index << '\n';
+        } else {
+            out << "  " << ptr << " = getelemptr " << address << ", " << index << '\n';
+        }
+
+        address = ptr;
+    }
+
+    return address;
 }
 
 std::string AssignStmtAST::GenerateIR(std::ostream &out, IRContext &context) const {
-    const auto address = lval->GetAddress(context);
+    const auto address = lval->GetAddress(out, context);
     const auto value = exp->GenerateIR(out, context);
     out << "  store " << value << ", " << address << '\n';
     return "";
