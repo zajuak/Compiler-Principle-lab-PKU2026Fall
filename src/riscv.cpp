@@ -1,5 +1,6 @@
 #include "riscv.h"
 #include "stack_frame.h"
+#include "reg_alloc.h"
 
 #include <cstddef>
 #include <string>
@@ -10,6 +11,7 @@ namespace {
 struct RiscvContext {
     StackFrame stack;
     std::string function_name;
+    RegisterAllocator reg_alloc;
 };
 
 //读取操作数
@@ -30,9 +32,17 @@ void LoadValue(koopa_raw_value_t value, const std::string &reg, std::ostream &ou
         case KOOPA_RVT_LOAD:
         case KOOPA_RVT_CALL:
         case KOOPA_RVT_GET_PTR:
-        case KOOPA_RVT_GET_ELEM_PTR:
-            EmitStackLoad(reg, context.stack.GetOffset(value), out);
-            break;
+        case KOOPA_RVT_GET_ELEM_PTR:{
+            // 查询寄存器缓存
+            const auto cached = context.reg_alloc.Lookup(value);
+            if (!cached.empty()) {
+                // 缓存命中
+                if (cached != reg) {
+                    out << "  mv " << reg << ", " << cached << '\n';
+                }
+            } 
+            else  EmitStackLoad(reg, context.stack.GetOffset(value), out);
+            break;}
         case KOOPA_RVT_FUNC_ARG_REF: {
             // index 从 0 开始。
             const auto index = value->kind.data.func_arg_ref.index;
@@ -48,6 +58,32 @@ void LoadValue(koopa_raw_value_t value, const std::string &reg, std::ostream &ou
             break;
         }
     }
+}
+
+// 保存指令的计算结果
+void SaveValue(koopa_raw_value_t value, const std::string &reg, std::ostream &out, RiscvContext &context) {
+    // 为计算结果分配寄存器
+    const auto target = context.reg_alloc.Allocate(value, context.stack, out);
+    // 将计算结果保存到分配的寄存器
+    if (target != reg) {
+        out << "  mv " << target << ", " << reg << '\n';
+    }
+}
+
+//存放操作数的寄存器
+std::string GetOperand(koopa_raw_value_t value, const std::string &fallback, std::ostream &out, RiscvContext &context) {
+    // 常量 0 可以直接使用 zero 寄存器
+    if (value->kind.tag == KOOPA_RVT_INTEGER && value->kind.data.integer.value == 0) {
+        return "zero";
+    }
+    // 如果已经存在于寄存器中，直接使用
+    auto reg = context.reg_alloc.Lookup(value);
+    if (!reg.empty()) {
+        return reg;
+    }
+    // 否则加载到备用寄存器
+    LoadValue(value, fallback, out, context);
+    return fallback;
 }
 
 // 计算指针偏移
@@ -104,8 +140,8 @@ void Visit(const koopa_raw_function_t &func, std::ostream &out, RiscvContext &co
 void Visit(const koopa_raw_basic_block_t &bb, std::ostream &out, RiscvContext &context);
 void Visit(const koopa_raw_value_t &value, std::ostream &out, RiscvContext &context);
 void Visit(const koopa_raw_return_t &ret, std::ostream &out, RiscvContext &context);
-void Visit(const koopa_raw_binary_t &binary, std::ostream &out, RiscvContext &context);
-void Visit(const koopa_raw_load_t &load, std::ostream &out, RiscvContext &context);
+void Visit(const koopa_raw_binary_t &binary, koopa_raw_value_t value, std::ostream &out, RiscvContext &context);
+void Visit(const koopa_raw_load_t &load, koopa_raw_value_t value, std::ostream &out, RiscvContext &context);
 void Visit(const koopa_raw_store_t &store, std::ostream &out, RiscvContext &context);
 void Visit(const koopa_raw_branch_t &branch, std::ostream &out, RiscvContext &context);
 void Visit(const koopa_raw_jump_t &jump, std::ostream &out, RiscvContext &context);
@@ -163,6 +199,10 @@ void Visit(const koopa_raw_function_t &func, std::ostream &out, RiscvContext &co
 
 // 访问基本块。
 void Visit(const koopa_raw_basic_block_t &bb, std::ostream &out, RiscvContext &context) {
+        // 新基本块从空缓存开始
+    context.reg_alloc.Clear();
+    // 分析当前基本块的最后使用位置
+    context.reg_alloc.Analyze(bb);
     out << BlockLabel(bb, context) << ":\n";
     Visit(bb->insts, out, context);
 }
@@ -186,8 +226,7 @@ void Visit(const koopa_raw_value_t &value, std::ostream &out, RiscvContext &cont
             break;
         }
         case KOOPA_RVT_LOAD:
-            Visit(kind.data.load, out, context);
-            EmitStackStore("t0", context.stack.GetOffset(value), out);
+            Visit(kind.data.load, value, out, context);
             break;
         case KOOPA_RVT_STORE:
             Visit(kind.data.store, out, context);
@@ -196,8 +235,7 @@ void Visit(const koopa_raw_value_t &value, std::ostream &out, RiscvContext &cont
             Visit(kind.data.ret, out, context);
             break;
         case KOOPA_RVT_BINARY:
-            Visit(kind.data.binary, out, context);
-            EmitStackStore("t0", context.stack.GetOffset(value), out);
+            Visit(kind.data.binary, value, out, context);
             break;
         case KOOPA_RVT_BRANCH:
             Visit(kind.data.branch, out, context);
@@ -209,7 +247,7 @@ void Visit(const koopa_raw_value_t &value, std::ostream &out, RiscvContext &cont
             Visit(kind.data.call, out, context);
             // 只有带返回值的调用才有结果栈槽。
             if (value->ty->tag != KOOPA_RTT_UNIT) {
-                EmitStackStore("a0", context.stack.GetOffset(value), out);
+                SaveValue(value, "a0", out, context);
             }
             break;
 
@@ -219,7 +257,7 @@ void Visit(const koopa_raw_value_t &value, std::ostream &out, RiscvContext &cont
             const int stride = GetTypeSize(value->ty->data.pointer.base);
             EmitPointerOffset(gep.src, gep.index, stride, out, context);
             // 保存计算得到的指针
-            EmitStackStore("t0", context.stack.GetOffset(value), out);
+            SaveValue(value, "t0", out, context);
             break;
         }
 
@@ -228,13 +266,15 @@ void Visit(const koopa_raw_value_t &value, std::ostream &out, RiscvContext &cont
             const int stride = GetTypeSize(value->ty->data.pointer.base);
             EmitPointerOffset(gp.src, gp.index, stride, out, context);
             // 保存计算得到的指针
-            EmitStackStore("t0", context.stack.GetOffset(value), out);
+            SaveValue(value, "t0", out, context);
             break;
         }
            
         default:
             break;
     }
+    // 当前指令已经生成，释放不再使用的临时值
+    context.reg_alloc.ReleaseAfter(value);
 }
 
 // 访问返回指令
@@ -242,6 +282,8 @@ void Visit(const koopa_raw_return_t &ret, std::ostream &out, RiscvContext &conte
     if (ret.value != nullptr) {
         LoadValue(ret.value, "a0", out, context);
     }
+    // 函数即将结束，直接丢弃中间结果
+    context.reg_alloc.Clear();
     // 此时 sp 仍指向当前函数的栈帧。
     if (context.stack.HasCall()) {
         EmitStackLoad("ra", context.stack.GetRaOffset(), out);
@@ -251,7 +293,7 @@ void Visit(const koopa_raw_return_t &ret, std::ostream &out, RiscvContext &conte
 }
 
 // 访问二元运算结果
-void Visit(const koopa_raw_binary_t &binary, std::ostream &out, RiscvContext &context){
+void Visit(const koopa_raw_binary_t &binary,koopa_raw_value_t value, std::ostream &out, RiscvContext &context){
     const char *instruction;
 
     switch (binary.op) {
@@ -293,39 +335,51 @@ void Visit(const koopa_raw_binary_t &binary, std::ostream &out, RiscvContext &co
             break;            
     }    
 
-    LoadValue(binary.lhs, "t0", out, context);
-    LoadValue(binary.rhs, "t1", out, context);
+    // 获取左右操作数所在的寄存器和结果寄存器
+    auto lhs = GetOperand(binary.lhs, "t0", out, context);
+    auto rhs = GetOperand(binary.rhs, "t1", out, context);
+    auto dest = context.reg_alloc.Allocate(value, context.stack, out);
+   
+    out << "  " << instruction << " " << dest << ", " << lhs << ", " << rhs << '\n';
 
-    out << "  " << instruction << " t0, t0, t1\n";
-
-    if (binary.op == KOOPA_RBO_EQ ||
-        binary.op == KOOPA_RBO_GE ||
-        binary.op == KOOPA_RBO_LE) {
-        out << "  seqz t0, t0\n";
+    if (binary.op == KOOPA_RBO_EQ || binary.op == KOOPA_RBO_GE || binary.op == KOOPA_RBO_LE) {
+        out << "  seqz " << dest << ", " << dest << '\n';
     } else if (binary.op == KOOPA_RBO_NOT_EQ) {
-        out << "  snez t0, t0\n";
+        out << "  snez " << dest << ", " << dest << '\n';
     }
 }
 
-void Visit(const koopa_raw_load_t &load, std::ostream &out, RiscvContext &context) {
-    // 获取源地址
-    LoadValue(load.src, "t0", out, context);
-    // 读取地址中的内容
-    out << "  lw t0, 0(t0)\n";
+void Visit(const koopa_raw_load_t &load, koopa_raw_value_t value, std::ostream &out, RiscvContext &context) {
+    // 局部变量直接通过栈偏移访问
+    if (load.src->kind.tag == KOOPA_RVT_ALLOC) {
+        auto dest = context.reg_alloc.Allocate(value, context.stack, out);
+        EmitStackLoad(dest, context.stack.GetOffset(load.src), out);
+        return;
+    }
+    // 全局变量或计算得到的指针
+    auto addr = GetOperand(load.src, "t0", out, context);
+    auto dest = context.reg_alloc.Allocate(value, context.stack, out);
+    out << "  lw " << dest << ", 0(" << addr << ")\n";
 }
 
 void Visit(const koopa_raw_store_t &store, std::ostream &out, RiscvContext &context) {
-    // 读取要写入的值。
-    LoadValue(store.value, "t0", out, context);
-    // 获取目标地址
-    LoadValue(store.dest, "t1", out, context);
+    // 获取需要写入的值
+    auto src = GetOperand(store.value, "t0", out, context);
+    // 局部变量直接通过栈偏移写入
+    if (store.dest->kind.tag == KOOPA_RVT_ALLOC) {
+        EmitStackStore(src, context.stack.GetOffset(store.dest), out);
+        return;
+    }
+    // 全局变量或计算得到的指针
+    auto addr = GetOperand(store.dest, "t1", out, context);
 
-    // 将值写入目标地址
-    out << "  sw t0, 0(t1)\n";
+    out << "  sw " << src << ", 0(" << addr << ")\n";
 }
 
 void Visit(const koopa_raw_branch_t &branch, std::ostream &out, RiscvContext &context) {
     LoadValue(branch.cond, "t0", out, context);
+    // 跳转前写回并清空缓存
+    context.reg_alloc.Flush(context.stack, out);
     out << "  beqz t0, 1f\n";
     out << "  tail " << BlockLabel(branch.true_bb, context) << '\n';
     out << "1:\n";
@@ -333,6 +387,7 @@ void Visit(const koopa_raw_branch_t &branch, std::ostream &out, RiscvContext &co
 }
 
 void Visit(const koopa_raw_jump_t &jump, std::ostream &out, RiscvContext &context) {
+    context.reg_alloc.Flush(context.stack, out);
     out << "  tail "<< BlockLabel(jump.target, context) << '\n';
 }
 
@@ -353,7 +408,8 @@ void Visit(const koopa_raw_call_t &call, std::ostream &out, RiscvContext &contex
             EmitStackStore("t0", offset, out);
         }
     }
-
+    // 调用前写回所有缓存
+    context.reg_alloc.Flush(context.stack, out);
     // 去掉 Koopa 函数名开头的 @。
     out << "  call " << (call.callee->name + 1) << '\n';
 }
