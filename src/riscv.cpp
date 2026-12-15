@@ -326,12 +326,14 @@ void Visit(const koopa_raw_store_t &store, std::ostream &out, RiscvContext &cont
 
 void Visit(const koopa_raw_branch_t &branch, std::ostream &out, RiscvContext &context) {
     LoadValue(branch.cond, "t0", out, context);
-    out << "  bnez t0, " << BlockLabel(branch.true_bb, context) << '\n';
-    out << "  j " << BlockLabel(branch.false_bb, context) << '\n';
+    out << "  beqz t0, 1f\n";
+    out << "  tail " << BlockLabel(branch.true_bb, context) << '\n';
+    out << "1:\n";
+    out << "  tail " << BlockLabel(branch.false_bb, context) << '\n';
 }
 
 void Visit(const koopa_raw_jump_t &jump, std::ostream &out, RiscvContext &context) {
-    out << "  j "<< BlockLabel(jump.target, context) << '\n';
+    out << "  tail "<< BlockLabel(jump.target, context) << '\n';
 }
 
 void Visit(const koopa_raw_call_t &call, std::ostream &out, RiscvContext &context) {
