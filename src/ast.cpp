@@ -3,7 +3,11 @@
 #include "array.h"
 
 #include <cstdint>
+#include <charconv>
+#include <optional>
+#include <limits>
 #include <stdexcept>
+
 
 std::string IRContext::NewTemp() {
     return "%" + std::to_string(next_temp++);
@@ -389,12 +393,41 @@ int NumAST::Calculate(const IRContext &) const {
     return num;
 }
 
+// 尝试将 IR 操作数解析为整数常量
+std::optional<int> TryGetConstant(const std::string &value) {
+    if (value.empty()) {
+        return std::nullopt;
+    }
+    int result;
+    const auto begin = value.data();
+    const auto end = begin + value.size();
+    auto [ptr, ec] = std::from_chars(begin, end, result);
+    if (ec == std::errc{} && ptr == end) {
+        return result;
+    }
+    return std::nullopt;
+}
+
+
 std::string ExpAST::GenerateIR(std::ostream &out, IRContext &context) const {
     const auto value = operand->GenerateIR(out, context);
     if (op == '+') {
         return value;
     }
-
+    // 尝试常量折叠
+    auto constant = TryGetConstant(value);
+       if (constant) {
+        switch (op) {
+            case '-':
+                if (*constant != std::numeric_limits<int>::min()) {
+                    return std::to_string(-*constant);
+                }
+                break;
+            case '!':
+                return std::to_string(*constant == 0);
+        }
+    }
+    //无法折叠
     const auto result = context.NewTemp();
     switch (op) {
         case '-':
@@ -421,6 +454,41 @@ int ExpAST::Calculate(const IRContext &context) const {
         default:
             return 0;
     }
+}
+
+// 尝试计算二元常量表达式
+std::optional<int> FoldBinary(const std::string &op, int lhs, int rhs) {
+    const std::int64_t left = lhs;
+    const std::int64_t right = rhs;
+
+    std::int64_t result;
+
+    // 算术运算
+    if (op == "+")      result = left + right;
+    else if (op == "-") result = left - right;
+    else if (op == "*") result = left * right;
+    else if (op == "/") {
+        if (right == 0) return std::nullopt;
+        result = left / right;
+    }
+    else if (op == "%") {
+        if (right == 0) return std::nullopt;
+        result = left % right;
+    }
+    // 比较运算
+    else if (op == "<")  return left < right;
+    else if (op == ">")  return left > right;
+    else if (op == "<=") return left <= right;
+    else if (op == ">=") return left >= right;
+    else if (op == "==") return left == right;
+    else if (op == "!=") return left != right;
+    else                 return std::nullopt;
+
+    // 超出 i32 范围时保留原来的计算
+    if (result < std::numeric_limits<int>::min() || result > std::numeric_limits<int>::max()) {
+        return std::nullopt;
+    }
+    return static_cast<int>(result);
 }
 
 std::string BinaryAST::GenerateIR(std::ostream &out, IRContext &context) const {
@@ -472,6 +540,15 @@ std::string BinaryAST::GenerateIR(std::ostream &out, IRContext &context) const {
 
     const auto left = lhs ->GenerateIR(out,context);
     const auto right = rhs ->GenerateIR(out,context);
+
+    // 尝试获取左右操作数的常量值
+    auto left_const = TryGetConstant(left);
+    auto right_const = TryGetConstant(right);
+    // 两个操作数均为常量
+    if (left_const && right_const) {
+        auto result = FoldBinary(op, *left_const, *right_const);
+        if (result)     return std::to_string(*result);
+    }
 
     const char *instruction;
     if (op == "+") {
