@@ -15,9 +15,22 @@ std::string RegisterAllocator::Lookup(koopa_raw_value_t value) {
 RegisterAllocator::RegisterInfo & RegisterAllocator::SelectRegister() {
     // 优先寻找空闲寄存器
     for (auto &reg : registers) {
-        if (reg.value == nullptr) {
+        if (reg.value == nullptr && reg.local == nullptr) {
             return reg;
         }
+    }
+    // 第二优先级：仅缓存局部变量的寄存器
+    RegisterInfo *candidate = nullptr;
+    for (auto &reg : registers) {
+        if (reg.value == nullptr) {
+            if (candidate == nullptr || reg.last_used < candidate->last_used) {
+                candidate = &reg;
+            }
+        }
+    }
+
+    if (candidate != nullptr) {
+        return *candidate;
     }
     // 所有寄存器均被占用，采用 LRU 替换
     auto *victim = &registers[0];
@@ -45,6 +58,7 @@ std::string RegisterAllocator::Allocate(koopa_raw_value_t value, const StackFram
     // 建立新的映射
     reg.value = value;
     reg.dirty = true;
+    reg.local = nullptr;
     reg.last_used = ++timestamp;
     return reg.name;
 }
@@ -63,6 +77,7 @@ void RegisterAllocator::Clear() {
         reg.value = nullptr;
         reg.dirty = false;
         reg.last_used = 0;
+        reg.local = nullptr;
     }
     timestamp = 0;
 }
@@ -129,11 +144,62 @@ void RegisterAllocator::ReleaseAfter(koopa_raw_value_t instruction) {
             if (reg.value == value) {
                 reg.value = nullptr;
                 reg.dirty = false;
-                reg.last_used = 0;
+                 // 如果仍然缓存局部变量，保留使用时间
+                if (reg.local == nullptr) {
+                    reg.last_used = 0;
+                }
                 break;
             }
         }
     }
+}
+
+std::string RegisterAllocator::LookupLocal( koopa_raw_value_t local) {
+    for (auto &reg : registers) {
+        if (reg.local != nullptr && reg.local == local) {
+            reg.last_used = ++timestamp;
+            return reg.name;
+        }
+    }
+    return "";
+}
+
+void RegisterAllocator::BindLocal(koopa_raw_value_t local, const std::string &name) {
+    // 清除该变量原来的缓存
+    for (auto &reg : registers) {
+        if (reg.local == local) {
+            reg.local = nullptr;
+        }
+    }
+    // 建立新的缓存关系
+    for (auto &reg : registers) {
+        if (reg.name == name) {
+            reg.local = local;
+            reg.last_used = ++timestamp;
+            return;
+        }
+    }
+}
+
+void RegisterAllocator::InvalidateLocals() {
+    for (auto &reg : registers) {
+        reg.local = nullptr;
+    }
+}
+
+bool RegisterAllocator::ReuseLocal( koopa_raw_value_t local, koopa_raw_value_t value) {
+    for (auto &reg : registers) {
+        // 缓存命中，并且原来的临时值已经失效
+        if (reg.local == local && reg.value == nullptr) {
+            // 直接建立新的临时值映射
+            reg.value = value;
+            reg.dirty = true;
+            reg.last_used = ++timestamp;
+            return true;
+        }
+    }
+
+    return false;
 }
 
 void RegisterAllocator::Spill(RegisterInfo &reg, const StackFrame &stack, std::ostream &out) {

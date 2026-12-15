@@ -5,6 +5,9 @@
 #include <string>
 #include "koopa.h"
 
+// 判断是否满足 12 位有符号立即数范围
+bool FitsImm12(int value);
+
 //修改栈指针
 void EmitStackAdjust(int delta, std::ostream &out);
 //load

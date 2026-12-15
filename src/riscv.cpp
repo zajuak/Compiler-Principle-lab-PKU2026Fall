@@ -338,6 +338,8 @@ void Visit(const koopa_raw_binary_t &binary,koopa_raw_value_t value, std::ostrea
     // 获取左右操作数所在的寄存器和结果寄存器
     auto lhs = GetOperand(binary.lhs, "t0", out, context);
     auto rhs = GetOperand(binary.rhs, "t1", out, context);
+    // 提前释放完成最后一次使用的操作数寄存器
+    context.reg_alloc.ReleaseAfter(value);
     auto dest = context.reg_alloc.Allocate(value, context.stack, out);
    
     out << "  " << instruction << " " << dest << ", " << lhs << ", " << rhs << '\n';
@@ -352,12 +354,30 @@ void Visit(const koopa_raw_binary_t &binary,koopa_raw_value_t value, std::ostrea
 void Visit(const koopa_raw_load_t &load, koopa_raw_value_t value, std::ostream &out, RiscvContext &context) {
     // 局部变量直接通过栈偏移访问
     if (load.src->kind.tag == KOOPA_RVT_ALLOC) {
+        // 尝试直接复用已有寄存器
+        if (context.reg_alloc.ReuseLocal(load.src, value)) {
+            return;
+        }
+        // 查询局部变量缓存
+        auto cached = context.reg_alloc.LookupLocal(load.src);
         auto dest = context.reg_alloc.Allocate(value, context.stack, out);
-        EmitStackLoad(dest, context.stack.GetOffset(load.src), out);
+        if (!cached.empty()) {
+            // 缓存命中，直接使用寄存器中的值
+            if (cached != dest) {
+                out << "  mv " << dest << ", " << cached << '\n';
+            }
+        } else {
+            // 缓存未命中，从栈中读取
+            EmitStackLoad(dest, context.stack.GetOffset(load.src), out);
+        }
+        // 建立局部变量缓存
+        context.reg_alloc.BindLocal(load.src, dest);
         return;
     }
     // 全局变量或计算得到的指针
     auto addr = GetOperand(load.src, "t0", out, context);
+    // 提前释放完成最后一次使用的操作数寄存器
+    context.reg_alloc.ReleaseAfter(value);
     auto dest = context.reg_alloc.Allocate(value, context.stack, out);
     out << "  lw " << dest << ", 0(" << addr << ")\n";
 }
@@ -368,12 +388,19 @@ void Visit(const koopa_raw_store_t &store, std::ostream &out, RiscvContext &cont
     // 局部变量直接通过栈偏移写入
     if (store.dest->kind.tag == KOOPA_RVT_ALLOC) {
         EmitStackStore(src, context.stack.GetOffset(store.dest), out);
+         // 更新局部变量缓存
+        context.reg_alloc.BindLocal(store.dest, src);
         return;
     }
     // 全局变量或计算得到的指针
     auto addr = GetOperand(store.dest, "t1", out, context);
 
     out << "  sw " << src << ", 0(" << addr << ")\n";
+
+    // 间接写入可能修改被缓存的局部变量
+    if (store.dest->kind.tag != KOOPA_RVT_GLOBAL_ALLOC) {
+        context.reg_alloc.InvalidateLocals();
+    }
 }
 
 void Visit(const koopa_raw_branch_t &branch, std::ostream &out, RiscvContext &context) {
@@ -392,6 +419,8 @@ void Visit(const koopa_raw_jump_t &jump, std::ostream &out, RiscvContext &contex
 }
 
 void Visit(const koopa_raw_call_t &call, std::ostream &out, RiscvContext &context) {
+    // 调用前写回所有缓存
+    context.reg_alloc.Flush(context.stack, out);
     // 将实参放到调用约定指定的位置。
     for (std::size_t i = 0; i < call.args.len; ++i) {
         auto arg = reinterpret_cast<koopa_raw_value_t>(call.args.buffer[i]);
@@ -408,8 +437,7 @@ void Visit(const koopa_raw_call_t &call, std::ostream &out, RiscvContext &contex
             EmitStackStore("t0", offset, out);
         }
     }
-    // 调用前写回所有缓存
-    context.reg_alloc.Flush(context.stack, out);
+
     // 去掉 Koopa 函数名开头的 @。
     out << "  call " << (call.callee->name + 1) << '\n';
 }

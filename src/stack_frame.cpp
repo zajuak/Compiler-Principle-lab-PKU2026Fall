@@ -4,13 +4,10 @@
 #include <algorithm>
 #include <stdexcept>
 
-namespace {
-
 bool FitsImm12(int value) {
     return value >= -2048 && value <= 2047;
 }
 
-}
 
 void EmitStackAdjust(int delta, std::ostream &out) {
     if (delta == 0) {
