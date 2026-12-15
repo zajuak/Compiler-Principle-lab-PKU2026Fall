@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <string>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 
@@ -85,7 +86,77 @@ std::string GetOperand(koopa_raw_value_t value, const std::string &fallback, std
     LoadValue(value, fallback, out, context);
     return fallback;
 }
+//优化立即数
+bool TryEmitImmediate(const koopa_raw_binary_t &binary, koopa_raw_value_t value, std::ostream &out, RiscvContext &context) {
+    auto lhs = binary.lhs;
+    auto rhs = binary.rhs;
 
+    // 对于满足交换律的运算，将常量放在右侧
+    if (lhs->kind.tag == KOOPA_RVT_INTEGER && rhs->kind.tag != KOOPA_RVT_INTEGER) {
+        switch (binary.op) {
+            case KOOPA_RBO_ADD:
+            case KOOPA_RBO_AND:
+            case KOOPA_RBO_OR:
+            case KOOPA_RBO_XOR:
+                std::swap(lhs, rhs);
+                break;
+            default:
+                break;
+        }
+    }
+    // 右操作数必须是常量
+    if (rhs->kind.tag != KOOPA_RVT_INTEGER) {
+        return false;
+    }
+    int imm = rhs->kind.data.integer.value;
+
+    const char *instruction;
+    switch (binary.op) {
+        case KOOPA_RBO_ADD:
+            instruction = "addi";
+            break;
+
+        case KOOPA_RBO_SUB:
+            // x - c 等价于 x + (-c)
+            if (imm < -2047 || imm > 2048) {
+                return false;
+            }
+            imm = -imm;
+            instruction = "addi";
+            break;
+
+        case KOOPA_RBO_AND:
+            instruction = "andi";
+            break;
+
+        case KOOPA_RBO_OR:
+            instruction = "ori";
+            break;
+
+        case KOOPA_RBO_XOR:
+            instruction = "xori";
+            break;
+
+        case KOOPA_RBO_LT:
+            instruction = "slti";
+            break;
+
+        default:
+            return false;
+    }
+    // 超出立即数范围，交给原来的实现处理
+    if (!FitsImm12(imm)) {
+        return false;
+    }
+    auto src = GetOperand(lhs, "t0", out, context);
+    context.reg_alloc.ReleaseAfter(value);
+
+    auto dest = context.reg_alloc.Allocate(value, context.stack, out);
+
+    out << "  " << instruction << " " << dest << ", " << src << ", " << imm << '\n';
+
+    return true;
+}
 // 计算指针偏移
 void EmitPointerOffset(koopa_raw_value_t src, koopa_raw_value_t index, int stride, std::ostream &out, RiscvContext &context) {
     // t0 保存基地址
@@ -271,7 +342,7 @@ void Visit(const koopa_raw_value_t &value, std::ostream &out, RiscvContext &cont
         }
            
         default:
-            break;
+            throw std::logic_error("Unsupported value type");
     }
     // 当前指令已经生成，释放不再使用的临时值
     context.reg_alloc.ReleaseAfter(value);
@@ -294,8 +365,11 @@ void Visit(const koopa_raw_return_t &ret, std::ostream &out, RiscvContext &conte
 
 // 访问二元运算结果
 void Visit(const koopa_raw_binary_t &binary,koopa_raw_value_t value, std::ostream &out, RiscvContext &context){
+    // 尝试立即数优化
+    if (TryEmitImmediate(binary, value, out, context)) {
+        return;
+    }
     const char *instruction;
-
     switch (binary.op) {
         case KOOPA_RBO_ADD:
             instruction = "add";
@@ -332,7 +406,21 @@ void Visit(const koopa_raw_binary_t &binary,koopa_raw_value_t value, std::ostrea
         case KOOPA_RBO_GT:
         case KOOPA_RBO_LE:
             instruction = "sgt";
-            break;            
+            break;           
+        case KOOPA_RBO_XOR:
+            instruction = "xor";
+            break;
+        case KOOPA_RBO_SHL:
+            instruction = "sll";
+            break;
+        case KOOPA_RBO_SHR:
+            instruction = "srl";
+            break;
+        case KOOPA_RBO_SAR:
+            instruction = "sra";
+            break;
+        default:
+            throw std::logic_error("Unsupported binary operator");
     }    
 
     // 获取左右操作数所在的寄存器和结果寄存器

@@ -48,6 +48,8 @@ private:
         bool dirty = false;
         std::size_t last_used = 0;
         bool local_dirty = false;
+        // 当前寄存器缓存的局部变量
+        koopa_raw_value_t local = nullptr;
     };
 
     // 可供分配的寄存器
