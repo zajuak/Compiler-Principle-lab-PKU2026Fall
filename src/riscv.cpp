@@ -6,6 +6,8 @@
 #include <string>
 #include <stdexcept>
 #include <utility>
+#include <cstdint>
+#include <limits>
 
 namespace {
 
@@ -63,6 +65,8 @@ void LoadValue(koopa_raw_value_t value, const std::string &reg, std::ostream &ou
             }
             break;
         }
+        default:
+            throw std::logic_error("Unsupported operand type");
     }
 }
 
@@ -255,17 +259,54 @@ bool TryEmitCompareBranch(koopa_raw_value_t compare, koopa_raw_value_t branch_va
 }
 
 // 计算指针偏移
-void EmitPointerOffset(koopa_raw_value_t src, koopa_raw_value_t index, int stride, std::ostream &out, RiscvContext &context) {
-    // t0 保存基地址
-    LoadValue(src, "t0", out, context);
-    // t1 保存下标
-    LoadValue(index, "t1", out, context);
-    // t2 保存步长
-    out << "  li t2, " << stride << '\n';
-    // 计算字节偏移量
-    out << "  mul t1, t1, t2\n";
+void EmitPointerOffset(koopa_raw_value_t value, koopa_raw_value_t src, koopa_raw_value_t index, int stride, std::ostream &out, RiscvContext &context) {
+    // 获取数组基地址
+    auto base = GetOperand(src, "t0", out, context);
+    // 情况一：下标为常量
+    if (index->kind.tag == KOOPA_RVT_INTEGER) {
+        const int idx = index->kind.data.integer.value;
+        // 编译阶段计算字节偏移量
+        const std::int64_t offset = static_cast<std::int64_t>(idx) * stride;
+        // 确保偏移量能够使用 32 位整数表示
+        if (offset >= std::numeric_limits<std::int32_t>::min() && offset <= std::numeric_limits<std::int32_t>::max()) {
+            context.reg_alloc.ReleaseAfter(value);
+            auto dest = context.reg_alloc.Allocate(value, context.stack, out);
+            // 偏移量为零，直接使用基地址
+            if (offset == 0) {
+                if (dest != base) {
+                    out << "  mv " << dest << ", " << base << '\n';
+                }
+                return;
+            }
+            // 偏移量满足 12 位立即数范围
+            if (FitsImm12(static_cast<int>(offset))) {
+                out << "  addi " << dest << ", " << base << ", " << offset << '\n';
+            } 
+            else {
+                // 大偏移量
+                out << "  li t2, " << offset << '\n';
+                out << "  add " << dest << ", " << base << ", t2\n";
+            }
+            return;
+        }
+    }
+    // 情况二：动态下标或常量偏移超出 32 位范围
+    auto idx = GetOperand(index, "t1", out, context);
+    // 提前释放不再使用的操作数
+    context.reg_alloc.ReleaseAfter(value);
+    // 分配结果寄存器
+    auto dest = context.reg_alloc.Allocate(value, context.stack, out);
+    // 步长为 2 的幂，使用左移
+    if (stride > 0 && (stride & (stride - 1)) == 0) {
+        const int shift =__builtin_ctz(static_cast<unsigned>(stride));
+        out << "  slli t2, " << idx << ", " << shift << '\n';
+    } else {
+        // 普通步长，保留乘法
+        out << "  li t2, " << stride << '\n';
+        out << "  mul t2, " << idx << ", t2\n";
+    }
     // 计算最终地址
-    out << "  add t0, t0, t1\n";
+    out << "  add " << dest << ", " << base << ", t2\n";
 }
 
 // 生成全局对象的初始化数据
@@ -436,18 +477,14 @@ void Visit(const koopa_raw_value_t &value, std::ostream &out, RiscvContext &cont
             const auto &gep = kind.data.get_elem_ptr;
             // 计算每个元素占用的字节数
             const int stride = GetTypeSize(value->ty->data.pointer.base);
-            EmitPointerOffset(gep.src, gep.index, stride, out, context);
-            // 保存计算得到的指针
-            SaveValue(value, "t0", out, context);
+            EmitPointerOffset(value, gep.src, gep.index, stride, out, context);
             break;
         }
 
         case KOOPA_RVT_GET_PTR: {
             const auto &gp = kind.data.get_ptr;
             const int stride = GetTypeSize(value->ty->data.pointer.base);
-            EmitPointerOffset(gp.src, gp.index, stride, out, context);
-            // 保存计算得到的指针
-            SaveValue(value, "t0", out, context);
+            EmitPointerOffset(value, gp.src, gp.index, stride, out, context);
             break;
         }
            
