@@ -15,6 +15,11 @@ struct RiscvContext {
     RegisterAllocator reg_alloc;
 };
 
+//生成汇编标签
+std::string BlockLabel(koopa_raw_basic_block_t bb, const RiscvContext &context) {
+    return ".L" + context.function_name + "_" + std::string(bb->name + 1);
+}
+
 //读取操作数
 void LoadValue(koopa_raw_value_t value, const std::string &reg, std::ostream &out, RiscvContext &context) {
     switch (value->kind.tag) {
@@ -98,6 +103,7 @@ bool TryEmitImmediate(const koopa_raw_binary_t &binary, koopa_raw_value_t value,
             case KOOPA_RBO_AND:
             case KOOPA_RBO_OR:
             case KOOPA_RBO_XOR:
+            case KOOPA_RBO_MUL:
                 std::swap(lhs, rhs);
                 break;
             default:
@@ -115,7 +121,6 @@ bool TryEmitImmediate(const koopa_raw_binary_t &binary, koopa_raw_value_t value,
         case KOOPA_RBO_ADD:
             instruction = "addi";
             break;
-
         case KOOPA_RBO_SUB:
             // x - c 等价于 x + (-c)
             if (imm < -2047 || imm > 2048) {
@@ -124,23 +129,44 @@ bool TryEmitImmediate(const koopa_raw_binary_t &binary, koopa_raw_value_t value,
             imm = -imm;
             instruction = "addi";
             break;
-
+        case KOOPA_RBO_MUL:
+         // x * 0 = 0
+            if (imm == 0) {
+                context.reg_alloc.ReleaseAfter(value);
+                auto dest = context.reg_alloc.Allocate(value, context.stack, out);
+                out << "  li " << dest << ", 0\n";
+                return true;
+            }
+            // x * 1 = x
+            else if (imm == 1) {
+                auto src = GetOperand(lhs, "t0", out, context);
+                context.reg_alloc.ReleaseAfter(value);
+                auto dest = context.reg_alloc.Allocate( value, context.stack, out);
+                if (src != dest) {
+                    out << "  mv " << dest << ", " << src << '\n';
+                }
+                return true;
+            }
+            // 判断是否为正的 2 的幂
+            if (imm > 0 && (imm & (imm - 1)) == 0) {
+                instruction = "slli";
+                imm = __builtin_ctz(static_cast<unsigned>(imm));
+            } else {
+                return false;
+            }
+            break;
         case KOOPA_RBO_AND:
             instruction = "andi";
             break;
-
         case KOOPA_RBO_OR:
             instruction = "ori";
             break;
-
         case KOOPA_RBO_XOR:
             instruction = "xori";
             break;
-
         case KOOPA_RBO_LT:
             instruction = "slti";
             break;
-
         default:
             return false;
     }
@@ -157,6 +183,77 @@ bool TryEmitImmediate(const koopa_raw_binary_t &binary, koopa_raw_value_t value,
 
     return true;
 }
+
+// 尝试合并比较指令与条件分支
+bool TryEmitCompareBranch(koopa_raw_value_t compare, koopa_raw_value_t branch_value, std::ostream &out, RiscvContext &context) {
+    // 第一条必须是二元运算
+    if (compare->kind.tag != KOOPA_RVT_BINARY) {
+        return false;
+    }
+    // 第二条必须是条件分支
+    if (branch_value->kind.tag != KOOPA_RVT_BRANCH) {
+        return false;
+    }
+
+    const auto &binary = compare->kind.data.binary;
+    const auto &branch = branch_value->kind.data.branch;
+
+    // 分支必须使用当前比较结果,比较结果只能被当前分支使用
+    if (branch.cond != compare || compare->used_by.len != 1) {
+        return false;
+    }
+
+    auto lhs = binary.lhs;
+    auto rhs = binary.rhs;
+
+    const char *instruction;
+
+    // 根据比较类型选择反向分支指令
+    switch (binary.op) {
+        case KOOPA_RBO_EQ:
+            instruction = "bne";
+            break;
+        case KOOPA_RBO_NOT_EQ:
+            instruction = "beq";
+            break;
+        case KOOPA_RBO_LT:
+            instruction = "bge";
+            break;
+        case KOOPA_RBO_GE:
+            instruction = "blt";
+            break;
+        case KOOPA_RBO_GT:
+            instruction = "bge";
+            std::swap(lhs, rhs);
+            break;
+        case KOOPA_RBO_LE:
+            instruction = "blt";
+            std::swap(lhs, rhs);
+            break;
+        default:
+            return false;
+    }
+
+    // 获取左右操作数
+    auto left = GetOperand(lhs, "t0", out, context);
+    auto right = GetOperand(rhs, "t1", out, context);
+
+    // 释放已经完成最后一次使用的临时值
+    context.reg_alloc.ReleaseAfter(compare);
+    context.reg_alloc.ReleaseAfter(branch_value);
+
+    // 写回其他仍然需要的值
+    context.reg_alloc.Flush(context.stack, out);
+
+    // 直接比较并跳转
+    out << "  " << instruction << " " << left << ", " << right << ", 1f\n";
+    out << "  tail " << BlockLabel(branch.true_bb, context) << '\n';
+    out << "1:\n";
+    out << "  tail " << BlockLabel(branch.false_bb, context) << '\n';
+
+    return true;
+}
+
 // 计算指针偏移
 void EmitPointerOffset(koopa_raw_value_t src, koopa_raw_value_t index, int stride, std::ostream &out, RiscvContext &context) {
     // t0 保存基地址
@@ -199,10 +296,7 @@ void EmitGlobalInitializer(koopa_raw_value_t init, std::ostream &out) {
     }
 }
 
-//生成汇编标签
-std::string BlockLabel(koopa_raw_basic_block_t bb, const RiscvContext &context) {
-    return ".L" + context.function_name + "_" + std::string(bb->name + 1);
-}
+
 
 // 提前声明所有重载，供下面的 Visit 函数相互调用。
 void Visit(const koopa_raw_program_t &program, std::ostream &out, RiscvContext &context);
@@ -275,7 +369,23 @@ void Visit(const koopa_raw_basic_block_t &bb, std::ostream &out, RiscvContext &c
     // 分析当前基本块的最后使用位置
     context.reg_alloc.Analyze(bb);
     out << BlockLabel(bb, context) << ":\n";
-    Visit(bb->insts, out, context);
+    const auto &insts = bb->insts;
+
+    for (std::size_t i = 0; i < insts.len; ++i) {
+        auto value = reinterpret_cast<koopa_raw_value_t>(insts.buffer[i]);
+        // 尝试合并相邻的比较和分支指令
+        if (i + 1 < insts.len && value->kind.tag == KOOPA_RVT_BINARY) {
+            auto next = reinterpret_cast<koopa_raw_value_t>(insts.buffer[i + 1]);
+
+            if (TryEmitCompareBranch(value, next, out, context)) {
+                // 下一条分支指令已经处理
+                ++i;
+                continue;
+            }
+        }
+        // 无法优化时正常生成汇编
+        Visit(value, out, context);
+    }
 }
 
 // 访问 Value，根据具体种类分派处理。
