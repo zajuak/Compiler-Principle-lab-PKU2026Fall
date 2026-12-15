@@ -62,6 +62,8 @@ class BaseAST {
     void GenerateIR(std::ostream &out) const;
     virtual std::string GenerateIR(std::ostream &out, IRContext &context) const = 0;
     virtual int Calculate(const IRContext &context) const;
+    //根据表达式结果生成条件跳转
+    virtual void GenerateCond(std::ostream &out, IRContext &context, const std::string &true_label, const std::string &false_label) const;
 };
 
 // CompUnit 是 BaseAST
@@ -225,6 +227,7 @@ class ExpAST : public BaseAST{
 
     std::string GenerateIR(std::ostream &out, IRContext &context) const override;
     int Calculate(const IRContext &context) const override;
+        virtual void GenerateCond(std::ostream &out, IRContext &context, const std::string &true_label, const std::string &false_label) const override;
 };
 
 class BinaryAST : public BaseAST{
@@ -236,6 +239,7 @@ class BinaryAST : public BaseAST{
 
     std::string GenerateIR(std::ostream &out, IRContext &context) const override;
     int Calculate(const IRContext &context) const override;   
+        virtual void GenerateCond(std::ostream &out, IRContext &context, const std::string &true_label, const std::string &false_label) const override;
 };
 
 class IfStmtAST : public BaseAST {

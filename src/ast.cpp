@@ -8,6 +8,20 @@
 #include <limits>
 #include <stdexcept>
 
+// 尝试将 IR 操作数解析为整数常量
+std::optional<int> TryGetConstant(const std::string &value) {
+    if (value.empty()) {
+        return std::nullopt;
+    }
+    int result;
+    const auto begin = value.data();
+    const auto end = begin + value.size();
+    auto [ptr, ec] = std::from_chars(begin, end, result);
+    if (ec == std::errc{} && ptr == end) {
+        return result;
+    }
+    return std::nullopt;
+}
 
 std::string IRContext::NewTemp() {
     return "%" + std::to_string(next_temp++);
@@ -51,6 +65,21 @@ void BaseAST::GenerateIR(std::ostream &out) const {
 }
 int BaseAST::Calculate(const IRContext &) const {
     return 0;
+}
+
+void BaseAST::GenerateCond(std::ostream &out, IRContext &context, const std::string &true_label, const std::string &false_label) const {
+    // 生成普通表达式
+    const auto value = GenerateIR(out, context);
+    // 尝试判断是否为常量
+    auto constant = TryGetConstant(value);
+    if (constant) {
+        // 常量条件直接无条件跳转
+        out << "  jump " << (*constant != 0 ? true_label : false_label) << '\n';
+    } else {
+        // 普通条件生成条件跳转
+        out << "  br " << value << ", " << true_label << ", " << false_label << '\n';
+    }
+    context.terminated = true;
 }
 
 std::string CompUnitAST::GenerateIR(std::ostream &out, IRContext &context) const {
@@ -393,22 +422,6 @@ int NumAST::Calculate(const IRContext &) const {
     return num;
 }
 
-// 尝试将 IR 操作数解析为整数常量
-std::optional<int> TryGetConstant(const std::string &value) {
-    if (value.empty()) {
-        return std::nullopt;
-    }
-    int result;
-    const auto begin = value.data();
-    const auto end = begin + value.size();
-    auto [ptr, ec] = std::from_chars(begin, end, result);
-    if (ec == std::errc{} && ptr == end) {
-        return result;
-    }
-    return std::nullopt;
-}
-
-
 std::string ExpAST::GenerateIR(std::ostream &out, IRContext &context) const {
     const auto value = operand->GenerateIR(out, context);
     if (op == '+') {
@@ -454,6 +467,20 @@ int ExpAST::Calculate(const IRContext &context) const {
         default:
             return 0;
     }
+}
+
+void ExpAST::GenerateCond(std::ostream &out, IRContext &context, const std::string &true_label, const std::string &false_label) const {
+    // 逻辑非：交换真假跳转目标
+    if (op == '!') {
+        operand->GenerateCond(out, context, false_label, true_label);
+        return;
+    }
+    // 一元正号不影响真假
+    if (op == '+') {
+        operand->GenerateCond(out, context, true_label, false_label);
+        return;
+    }
+    BaseAST::GenerateCond(out, context, true_label, false_label);
 }
 
 // 尝试计算二元常量表达式
@@ -621,15 +648,40 @@ int BinaryAST::Calculate(const IRContext &context) const {
     return 0;
 }
 
-std::string IfStmtAST::GenerateIR(std::ostream &out, IRContext &context) const {
-    const auto cond = condition->GenerateIR(out, context);
+void BinaryAST::GenerateCond(std::ostream &out, IRContext &context, const std::string &true_label, const std::string &false_label) const {
+    // 逻辑与
+    if (op == "&&") {
+        const auto rhs_label = context.NewLabel("and_rhs");
+        // 左侧成立才计算右侧
+        lhs->GenerateCond( out, context, rhs_label, false_label);
+        // 生成右侧基本块
+        out << '\n' << rhs_label << ":\n";
+        context.terminated = false;
+        rhs->GenerateCond(out, context, true_label, false_label);
+        return;
+    }
+    // 逻辑或
+    if (op == "||") {
+        const auto rhs_label = context.NewLabel("or_rhs");
+        // 左侧不成立才计算右侧
+        lhs->GenerateCond(out, context, true_label, rhs_label);
+        // 生成右侧基本块
+        out << '\n' << rhs_label << ":\n";
+        context.terminated = false;
+        rhs->GenerateCond( out, context, true_label, false_label);
+        return;
+    }
+    // 其他二元表达式使用默认处理方式
+    BaseAST::GenerateCond(out, context, true_label, false_label);
+}
 
+std::string IfStmtAST::GenerateIR(std::ostream &out, IRContext &context) const {
     const auto then_label = context.NewLabel("then");
     const auto else_label = context.NewLabel("else");
     const auto end_label = context.NewLabel("end");
 
-    // 没有 else 时，条件不成立就直接进入汇合块。
-    out << "  br " << cond << ", " << then_label << ", " << (else_stmt ? else_label : end_label)<< '\n';
+    // 直接生成条件控制流
+    condition->GenerateCond(out, context, then_label, else_stmt ? else_label : end_label);
     context.terminated = true;
 
     // 没有 else 时，假分支一定需要汇合块。
@@ -681,8 +733,7 @@ std::string WhileStmtAST::GenerateIR(std::ostream &out, IRContext &context) cons
     out << '\n' << condition_label << ":\n";
     context.terminated = false;
 
-    const auto cond = condition->GenerateIR(out, context);
-    out << "  br " << cond << ", " << body_label << ", " << end_label << '\n';
+    condition->GenerateCond(out, context, body_label, end_label);
     context.terminated = true;
 
     // 生成循环体，记录当前循环的跳转目标。
