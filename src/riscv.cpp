@@ -1,6 +1,7 @@
 #include "riscv.h"
 #include "stack_frame.h"
 #include "reg_alloc.h"
+#include "ir_optimizer.h"
 
 #include <cstddef>
 #include <string>
@@ -13,13 +14,19 @@ namespace {
 
 struct RiscvContext {
     StackFrame stack;
+    IROptimizer optimizer;
     std::string function_name;
     RegisterAllocator reg_alloc;
+    koopa_raw_basic_block_t next_bb = nullptr;
 };
 
 //生成汇编标签
 std::string BlockLabel(koopa_raw_basic_block_t bb, const RiscvContext &context) {
     return ".L" + context.function_name + "_" + std::string(bb->name + 1);
+}
+
+std::string JumpLabel(koopa_raw_basic_block_t bb, const RiscvContext &context) {
+    return BlockLabel(context.optimizer.JumpTarget(bb), context);
 }
 
 //读取操作数
@@ -251,9 +258,9 @@ bool TryEmitCompareBranch(koopa_raw_value_t compare, koopa_raw_value_t branch_va
 
     // 直接比较并跳转
     out << "  " << instruction << " " << left << ", " << right << ", 1f\n";
-    out << "  tail " << BlockLabel(branch.true_bb, context) << '\n';
+    out << "  j " << JumpLabel(branch.true_bb, context) << '\n';
     out << "1:\n";
-    out << "  tail " << BlockLabel(branch.false_bb, context) << '\n';
+    out << "  j " << JumpLabel(branch.false_bb, context) << '\n';
 
     return true;
 }
@@ -371,6 +378,10 @@ void Visit(const koopa_raw_slice_t &slice, std::ostream &out, RiscvContext &cont
                 Visit(reinterpret_cast<koopa_raw_function_t>(ptr), out, context);
                 break;
             case KOOPA_RSIK_BASIC_BLOCK:
+                // 按实际输出顺序记录下一个基本块，最后一个块没有后继布局。
+                context.next_bb = i + 1 < slice.len
+                    ? reinterpret_cast<koopa_raw_basic_block_t>(slice.buffer[i + 1])
+                    : nullptr;
                 Visit(reinterpret_cast<koopa_raw_basic_block_t>(ptr), out, context);
                 break;
             case KOOPA_RSIK_VALUE:
@@ -388,6 +399,7 @@ void Visit(const koopa_raw_function_t &func, std::ostream &out, RiscvContext &co
     if (func -> bbs.len == 0) return;
 
     context = RiscvContext{};
+    context.optimizer.Analyze(func);
     context.stack.Analyze(func);
     const char *name = func -> name +1;
     context.function_name = name;
@@ -643,14 +655,17 @@ void Visit(const koopa_raw_branch_t &branch, std::ostream &out, RiscvContext &co
     // 跳转前写回并清空缓存
     context.reg_alloc.Flush(context.stack, out);
     out << "  beqz t0, 1f\n";
-    out << "  tail " << BlockLabel(branch.true_bb, context) << '\n';
+    out << "  j " << JumpLabel(branch.true_bb, context) << '\n';
     out << "1:\n";
-    out << "  tail " << BlockLabel(branch.false_bb, context) << '\n';
+    out << "  j " << JumpLabel(branch.false_bb, context) << '\n';
 }
 
 void Visit(const koopa_raw_jump_t &jump, std::ostream &out, RiscvContext &context) {
     context.reg_alloc.Flush(context.stack, out);
-    out << "  tail "<< BlockLabel(jump.target, context) << '\n';
+    auto target = context.optimizer.JumpTarget(jump.target);
+    if (target != context.next_bb) {
+        out << "  j " << BlockLabel(target, context) << '\n';
+    }
 }
 
 void Visit(const koopa_raw_call_t &call, std::ostream &out, RiscvContext &context) {
